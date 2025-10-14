@@ -1,0 +1,17 @@
+{
+  "servers": {
+    "ado-mcp": {
+	  "type": "stdio",
+      "command": "node",
+      "args": ["path to this server.js"],
+      "env": {
+        "ADO_ORG": "your-azure-devops-organization",
+        "ADO_PROJECT": "your-project-name-or-guid",
+        "ADO_PAT": "your-personal-access-token",
+        "GIT_USER_NAME": "Your Name",
+        "GIT_USER_EMAIL": "your.email@example.com",
+        "DEFAULT_AREA_PATH": "YourProject\\Area\\SubArea"
+      }
+    }
+  }
+}

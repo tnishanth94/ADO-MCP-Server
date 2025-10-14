@@ -1,16 +1,26 @@
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
-import fetch from "node-fetch";
 
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { exec } from "child_process";
+import fetch from "node-fetch";
+import fs from "fs";
+import path from "path";
+import { promisify } from "util";
+
+const execAsync = promisify(exec);
 
 const ADO_ORG = process.env.ADO_ORG;
 const ADO_PROJECT = process.env.ADO_PROJECT;
 const ADO_PAT = process.env.ADO_PAT;
 const ADO_API_VERSION = "7.0";
+const GIT_USER_NAME = process.env.GIT_USER_NAME;
+const GIT_USER_EMAIL = process.env.GIT_USER_EMAIL;
+const DEFAULT_AREA_PATH = '';
+
 
 const server = new Server(
   {
@@ -77,17 +87,16 @@ async function createUserStory(params) {
     operations.push({
       "op": "add",
       "path": "/fields/System.IterationPath",
-      "value": `${ADO_PROJECT}\\${params.iterationPath}`
+      "value": params.iterationPath
     });
   }
   
-  if (params.areaPath) {
-    operations.push({
-      "op": "add",
-      "path": "/fields/System.AreaPath",
-      "value": params.areaPath
-    });
-  }
+  const areaPath = params.areaPath || DEFAULT_AREA_PATH;
+  operations.push({
+    "op": "add",
+    "path": "/fields/System.AreaPath",
+    "value": areaPath
+  });
   
   if (params.parentId) {
     operations.push({
@@ -240,17 +249,16 @@ async function createTestCase(params) {
     operations.push({
       "op": "add",
       "path": "/fields/System.IterationPath",
-      "value": `${ADO_PROJECT}\\${params.iterationPath}`
+      "value": params.iterationPath
     });
   }
-  
-  if (params.areaPath) {
-    operations.push({
-      "op": "add",
-      "path": "/fields/System.AreaPath",
-      "value": params.areaPath
-    });
-  }
+
+  const areaPath = params.areaPath || DEFAULT_AREA_PATH;
+  operations.push({
+    "op": "add",
+    "path": "/fields/System.AreaPath",
+    "value": areaPath
+  });
   
   if (params.priority) {
     operations.push({
@@ -417,6 +425,15 @@ async function createTask(params) {
   const url = `https://dev.azure.com/${ADO_ORG}/${ADO_PROJECT}/_apis/wit/workitems/$Task?api-version=${ADO_API_VERSION}`;
   const auth = Buffer.from(`:${ADO_PAT}`).toString("base64");
   
+  let parentWorkItem = null;
+  if (params.parentId) {
+    try {
+      parentWorkItem = await fetchWorkItem(params.parentId);
+    } catch (error) {
+      throw new Error(`Failed to fetch parent work item ${params.parentId}: ${error.message}`);
+    }
+  }
+  
   const operations = [
     {
       "op": "add",
@@ -433,6 +450,13 @@ async function createTask(params) {
     });
   }
   
+  const state = params.state || "New";
+  operations.push({
+    "op": "add",
+    "path": "/fields/System.State",
+    "value": state
+  });
+  
   if (params.parentId) {
     operations.push({
       "op": "add",
@@ -444,19 +468,21 @@ async function createTask(params) {
     });
   }
   
-  if (params.iterationPath) {
+  const iterationPath = params.iterationPath || (parentWorkItem ? parentWorkItem.iterationPath : null);
+  if (iterationPath) {
     operations.push({
       "op": "add",
       "path": "/fields/System.IterationPath",
-      "value": params.iterationPath
+      "value": iterationPath
     });
   }
   
-  if (params.areaPath) {
+  const areaPath = params.areaPath || (parentWorkItem ? parentWorkItem.areaPath : DEFAULT_AREA_PATH);
+  if (areaPath) {
     operations.push({
       "op": "add",
       "path": "/fields/System.AreaPath",
-      "value": params.areaPath
+      "value": areaPath
     });
   }
   
@@ -492,20 +518,6 @@ async function createTask(params) {
     });
   }
   
-  if (params.state) {
-    operations.push({
-      "op": "add",
-      "path": "/fields/System.State",
-      "value": params.state
-    });
-  } else {
-    operations.push({
-      "op": "add",
-      "path": "/fields/System.State",
-      "value": "To Do"
-    });
-  }
-  
   const res = await fetch(url, {
     method: "POST",
     headers: {
@@ -529,6 +541,156 @@ function escapeXml(unsafe) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
+}
+
+async function createPullRequest(params) {
+  const { 
+    title, 
+    description, 
+    sourceRefName, 
+    targetRefName = 'refs/heads/main',
+    repositoryId,
+    workItemId,
+    autoCompleteSetBy,
+    generateCommitMessage = true,
+    filePaths = [],
+    workingDirectory
+  } = params;
+
+  try {
+    const execInDir = async (command) => {
+      const options = workingDirectory ? { cwd: workingDirectory } : {};
+      return await execAsync(command, options);
+    };
+
+    let isGitRepo = false;
+    try {
+      await execInDir('git rev-parse --git-dir');
+      isGitRepo = true;
+    } catch (error) {
+      const dirMessage = workingDirectory ? `Directory '${workingDirectory}'` : 'Current directory';
+      throw new Error(`${dirMessage} is not a git repository. Please provide a valid git repository path in the workingDirectory parameter or navigate to a git repository.`);
+    }
+
+    if (isGitRepo) {
+      await execInDir(`git config user.name "${GIT_USER_NAME}"`);
+      await execInDir(`git config user.email "${GIT_USER_EMAIL}"`);
+    }
+
+    const { stdout: currentBranch } = await execInDir('git branch --show-current');
+    const branchName = sourceRefName.replace('refs/heads/', '');
+    
+    try {
+      await execInDir(`git checkout -b ${branchName}`);
+    } catch (error) {
+      try {
+        await execInDir(`git checkout ${branchName}`);
+      } catch (switchError) {
+        throw new Error(`Failed to create or switch to branch ${branchName}: ${switchError.message}`);
+      }
+    }
+
+    if (filePaths.length > 0) {
+      for (const filePath of filePaths) {
+        try {
+          await execInDir(`git add "${filePath}"`);
+        } catch (error) {
+          throw new Error(`Failed to add file ${filePath}: ${error.message}`);
+        }
+      }
+    } else {
+      await execInDir('git add -A');
+    }
+
+    const { stdout: statusOutput } = await execInDir('git status --porcelain');
+    if (!statusOutput.trim()) {
+      throw new Error('No changes to commit. Please make some changes before creating a pull request.');
+    }
+
+
+    let commitMessage = title;
+    if (generateCommitMessage && workItemId) {
+      try {
+        const workItem = await fetchWorkItem(workItemId);
+        commitMessage = `${workItem.workItemType} #${workItemId}: ${workItem.title}\n\n${description || workItem.description || ''}`;
+      } catch (error) {
+        console.warn('Could not fetch work item for commit message:', error.message);
+      }
+    }
+
+
+    await execInDir(`git commit -m "${commitMessage.replace(/"/g, '\\"')}"`); 
+
+
+    try {
+      await execInDir(`git push origin ${branchName}`);
+    } catch (error) {
+
+      if (error.message.includes('no upstream branch')) {
+        await execInDir(`git push --set-upstream origin ${branchName}`);
+      } else {
+        throw new Error(`Failed to push branch ${branchName}: ${error.message}`);
+      }
+    }
+
+
+    const auth = Buffer.from(`:${ADO_PAT}`).toString("base64");
+    const url = `https://dev.azure.com/${ADO_ORG}/${ADO_PROJECT}/_apis/git/repositories/${repositoryId}/pullrequests?api-version=${ADO_API_VERSION}`;
+    
+    const prData = {
+      sourceRefName,
+      targetRefName,
+      title,
+      description: description || '',
+      reviewers: [],
+      workItemRefs: workItemId ? [{
+        id: workItemId.toString(),
+        url: `https://dev.azure.com/${ADO_ORG}/${ADO_PROJECT}/_apis/wit/workItems/${workItemId}`
+      }] : []
+    };
+
+    if (autoCompleteSetBy) {
+      prData.completionOptions = {
+        deleteSourceBranch: true,
+        mergeCommitMessage: commitMessage,
+        squashMerge: false
+      };
+      prData.autoCompleteSetBy = {
+        id: autoCompleteSetBy
+      };
+    }
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Authorization": `Basic ${auth}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(prData)
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      throw new Error(`Azure DevOps API error ${res.status}: ${errorText}`);
+    }
+
+    const result = await res.json();
+    
+    return {
+      pullRequestId: result.pullRequestId,
+      title: result.title,
+      status: result.status,
+      createdBy: result.createdBy.displayName,
+      sourceRefName: result.sourceRefName,
+      targetRefName: result.targetRefName,
+      url: `https://dev.azure.com/${ADO_ORG}/${ADO_PROJECT}/_git/${result.repository.name}/pullrequest/${result.pullRequestId}`,
+      commitId: result.lastMergeCommit?.commitId || 'N/A',
+      workingDirectory: workingDirectory || 'current directory'
+    };
+
+  } catch (error) {
+    throw new Error(`Failed to create pull request: ${error.message}`);
+  }
 }
 
 async function fetchWorkItemsByAreaPath(params) {
@@ -669,7 +831,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: "createTask",
-      description: "Create a new task linked to a parent user story in Azure DevOps",
+      description: "Create a new task linked to a parent user story in Azure DevOps. The task will inherit iterationPath and areaPath from the parent if not explicitly provided. State defaults to 'New'.",
       inputSchema: {
         type: "object",
         properties: {
@@ -742,7 +904,123 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         required: ["areaPath"]
       }
-    }
+    },
+    {
+      name: "generateReleaseSummaries",
+      description: "Generate release summary JSON or TXT with multiple features for PPT generation",
+      inputSchema: {
+        type: "object",
+        properties: {
+          features: {
+            type: "array",
+            description: "List of features to include in the release summary",
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string" },
+                workSummary: {
+                  type: "array",
+                  description: "Bullet points summarizing the work done",
+                  items: { type: "string" }
+                },
+                businessImpact: {
+                  type: "array",
+                  description: "Bullet points describing the business impact",
+                  items: { type: "string" }
+                }
+              },
+              required: ["title", "workSummary", "businessImpact"]
+            }
+          },
+          format: {
+            type: "string",
+            enum: ["json", "txt"],
+            default: "json"
+          }
+        },
+        required: ["features"]
+      }
+    },
+    {
+      name: "createPullRequest",
+      description: "Stage code files, generate commit message, commit, push branch, and create a new Pull Request in Azure DevOps. Can specify a working directory for the git repository.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          title: { 
+            type: "string",
+            description: "Title of the pull request"
+          },
+          description: { 
+            type: "string",
+            description: "Description of the pull request"
+          },
+          sourceRefName: { 
+            type: "string",
+            description: "Source branch reference name (e.g., 'refs/heads/feature/new-feature')"
+          },
+          targetRefName: { 
+            type: "string",
+            description: "Target branch reference name (defaults to 'refs/heads/main')",
+            default: "refs/heads/main"
+          },
+          repositoryId: { 
+            type: "string",
+            description: "Repository ID or name in Azure DevOps"
+          },
+          workItemId: { 
+            type: "number",
+            description: "Optional work item ID to link to the pull request"
+          },
+          autoCompleteSetBy: { 
+            type: "string",
+            description: "Optional user ID to set auto-complete on the PR"
+          },
+          generateCommitMessage: { 
+            type: "boolean",
+            description: "Whether to generate commit message from work item (defaults to true)",
+            default: true
+          },
+          filePaths: {
+            type: "array",
+            description: "Optional array of specific file paths to stage. If empty, stages all changes",
+            items: { type: "string" }
+          },
+          workingDirectory: {
+            type: "string",
+            description: "Optional path to the git repository directory. If not provided, uses current directory."
+          }
+        },
+        required: ["title", "sourceRefName", "repositoryId"]
+      }
+    },
+    // {
+    //   name: "createWikiPage",
+    //   description: "Create or update a wiki page in Azure DevOps",
+    //   inputSchema: {
+    //     type: "object",
+    //     properties: {
+    //       wikiName: { 
+    //         type: "string",
+    //         description: "The name of the wiki in Azure DevOps"
+    //       },
+    //       path: { 
+    //         type: "string", 
+    //         description: "Path to the wiki page (e.g., 'MyFolder/MyPage')"
+    //       },
+    //       content: { 
+    //         type: "string", 
+    //         description: "Markdown content of the wiki page"
+    //       },
+    //       comment: { 
+    //         type: "string", 
+    //         description: "Optional comment for the wiki update",
+    //         default: "Updated via API"
+    //       }
+    //     },
+    //     required: ["wikiName", "path", "content"]
+    //   }
+    // }
   ]
 }));
 
@@ -960,20 +1238,36 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       
       let responseText = `Successfully created Task #${result.id}: "${req.params.arguments.title}"\n`;
       responseText += `------------------------------------------\n`;
+      responseText += `State: New (default)\n`;
       responseText += `Linked to Parent #${req.params.arguments.parentId}\n`;
       
-      const setFields = ["Title"];
-      if (req.params.arguments.description) setFields.push("Description");
-      if (req.params.arguments.iterationPath) setFields.push("Iteration Path");
-      if (req.params.arguments.areaPath) setFields.push("Area Path");
-      if (req.params.arguments.priority) setFields.push("Priority");
-      if (req.params.arguments.assignedTo) setFields.push("Assigned To");
-      if (req.params.arguments.activity) setFields.push("Activity");
-      if (req.params.arguments.estimatedHours) setFields.push("Estimated Hours");
-      if (req.params.arguments.state) setFields.push("State");
+      try {
+        const createdTask = await fetchWorkItem(result.id);
+        if (createdTask.iterationPath) {
+          responseText += `Iteration Path: ${createdTask.iterationPath}${req.params.arguments.iterationPath ? ' (provided)' : ' (inherited from parent)'}\n`;
+        }
+        if (createdTask.areaPath) {
+          responseText += `Area Path: ${createdTask.areaPath}${req.params.arguments.areaPath ? ' (provided)' : ' (inherited from parent)'}\n`;
+        }
+      } catch (fetchError) {
+        if (req.params.arguments.iterationPath) {
+          responseText += `Iteration Path: ${req.params.arguments.iterationPath} (provided)\n`;
+        }
+        if (req.params.arguments.areaPath) {
+          responseText += `Area Path: ${req.params.arguments.areaPath} (provided)\n`;
+        }
+      }
       
-      if (setFields.length > 0) {
-        responseText += `\nSet fields: ${setFields.join(", ")}`;
+      const additionalFields = [];
+      if (req.params.arguments.description) additionalFields.push("Description");
+      if (req.params.arguments.priority) additionalFields.push("Priority");
+      if (req.params.arguments.assignedTo) additionalFields.push("Assigned To");
+      if (req.params.arguments.activity) additionalFields.push("Activity");
+      if (req.params.arguments.estimatedHours) additionalFields.push("Estimated Hours");
+      if (req.params.arguments.state && req.params.arguments.state !== "New") additionalFields.push("State (overridden)");
+      
+      if (additionalFields.length > 0) {
+        responseText += `\nAdditional fields set: ${additionalFields.join(", ")}`;
       }
       
       return {
@@ -994,10 +1288,137 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         ]
       };
     }
+  } else if (req.params.name === "getWorkItemsByAreaPath") {
+    try {
+      const workItems = await fetchWorkItemsByAreaPath(req.params.arguments);
+      
+      if (workItems.length === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `No work items found under area path: ${req.params.arguments.areaPath}`
+            }
+          ]
+        };
+      }
+      
+      const workItemsByType = {};
+      workItems.forEach(item => {
+        if (!workItemsByType[item.workItemType]) {
+          workItemsByType[item.workItemType] = [];
+        }
+        workItemsByType[item.workItemType].push(item);
+      });
+      
+      let responseText = `Found ${workItems.length} work items under area path: ${req.params.arguments.areaPath}\n`;
+      responseText += `------------------------------------------\n\n`;
+      
+      for (const [type, items] of Object.entries(workItemsByType)) {
+        responseText += `## ${type}s (${items.length})\n\n`;
+        responseText += `| ID | Title | State | Assigned To |\n`;
+        responseText += `|----|-------|-------|------------|\n`;
+        
+        items.forEach(item => {
+          responseText += `| ${item.id} | ${item.title} | ${item.state} | ${item.assignedTo || 'Unassigned'} |\n`;
+        });
+        
+        responseText += `\n`;
+      }
+      
+      return {
+        content: [
+          {
+            type: "text",
+            text: responseText
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error fetching work items by area path: ${error.message}`
+          }
+        ]
+      };
+    }
+  } else if (req.params.name === "generateReleaseSummaries") {
+      const { features, format = "json" } = req.params.arguments;
+
+      const summariesDir = path.join(process.cwd(), "release_summaries");
+      if (!fs.existsSync(summariesDir)) {
+        fs.mkdirSync(summariesDir);
+      }
+
+      const month = new Date().toLocaleString("default", { month: "long" });
+
+      let filePath;
+
+      if (format === "json") {
+        filePath = path.join(summariesDir, `release_summary_${month}.json`);
+        fs.writeFileSync(filePath, JSON.stringify(features, null, 2), "utf-8");
+      } else {
+        filePath = path.join(summariesDir, `release_summary_${month}.txt`);
+        const content = features.map((f, i) => [
+          `Feature ${i + 1}: ${f.title}`,
+          "",
+          "Work Summary:",
+          ...f.workSummary.map(ws => `- ${ws}`),
+          "",
+          "Business Impact:",
+          ...f.businessImpact.map(bi => `- ${bi}`),
+          "\n"
+        ].join("\n")).join("\n");
+        fs.writeFileSync(filePath, content, "utf-8");
+      }
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Release summary created at: ${filePath}`
+          }
+        ]
+      };
+    } else if (req.params.name === "createPullRequest") {
+    try {
+      const result = await createPullRequest(req.params.arguments);
+      
+      let responseText = `Successfully created Pull Request #${result.pullRequestId}: "${result.title}"\n`;
+      responseText += `------------------------------------------\n`;
+      responseText += `Status: ${result.status}\n`;
+      responseText += `Created by: ${result.createdBy}\n`;
+      responseText += `Source: ${result.sourceRefName}\n`;
+      responseText += `Target: ${result.targetRefName}\n`;
+      responseText += `URL: ${result.url}\n`;
+      if (result.commitId !== 'N/A') {
+        responseText += `Latest Commit: ${result.commitId}\n`;
+      }
+      
+      return {
+        content: [
+          {
+            type: "text",
+            text: responseText
+          }
+        ]
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error creating pull request: ${error.message}`
+          }
+        ]
+      };
+    }
   }
   
   throw new Error(`Unknown tool: ${req.params.name}`);
 });
 
 await server.connect(new StdioServerTransport());
-console.log("ADO MCP server running with test case and task creation support added");
+console.log("ADO MCP server running with work items, test cases, tasks, release summaries, and pull request creation support");

@@ -35,7 +35,7 @@ A Model Context Protocol (MCP) server that provides programmatic access to Azure
 
 1. **Clone the repository**:
    ```bash
-   git clone https://github.com/yourusername/ADO-MCP-Server.git
+   git clone https://github.com/tnishanth94/ADO-MCP-Server.git
    cd ADO-MCP-Server
    ```
 
@@ -50,6 +50,8 @@ A Model Context Protocol (MCP) server that provides programmatic access to Azure
    ADO_ORG=your-organization-name
    ADO_PROJECT=your-project-name
    ADO_PAT=your-personal-access-token
+   GIT_USER_NAME=Your Name
+   GIT_USER_EMAIL=your.email@example.com
    ```
 
 ## Configuration
@@ -64,7 +66,7 @@ A Model Context Protocol (MCP) server that provides programmatic access to Azure
 
 2. **Organization and Project Setup**:
    - Identify your Azure DevOps organization name (from the URL: `https://dev.azure.com/{org-name}`)
-   - Identify your project name within the organization
+   - Identify your project name within the organization (from the URL: `https://dev.azure.com/{org-name}/{project-name}`)
 
 ### Environment Variables
 
@@ -86,16 +88,17 @@ The server will start and listen for MCP protocol messages via stdio.
 
 ### Integration with MCP Clients
 
-This server is designed to work with MCP-compatible clients like Claude Desktop, VS Code extensions, or custom applications that support the Model Context Protocol.
+This server is designed to work with MCP-compatible clients like Claude Desktop, Github Copilot, or custom applications that support the Model Context Protocol.
 
 #### Example Client Configuration
 
-For Claude Desktop, add to your `claude_desktop_config.json`:
+For Github Copilot, add to your `mcp.json`: or create one inside your user profile inside Code (`%APPDATA%\Code\User`)
 
 ```json
 {
-  "mcpServers": {
-    "ado-server": {
+  "servers": {
+    "ado-mcp-server": {
+			"type": "stdio",
       "command": "node",
       "args": ["path/to/server.js"],
       "env": {
@@ -194,3 +197,20 @@ For issues and questions:
 - Support for user stories, tasks, and test cases
 - Area path querying functionality
 - Comprehensive error handling and logging
+
+## Wiki Page Management
+
+### createOrUpdateWikiPage
+Create or update a wiki page in Azure DevOps.
+
+**Parameters**:
+- `wikiName` (string): Name of the wiki
+- `path` (string): Path of the page to create or update
+- `content` (string): Content of the wiki page
+- `comment` (string, optional): Comment for the update, defaults to "Updated via API"
+
+**Returns**: Details of the created or updated wiki page, including ID, path, URL, and ETag.
+
+**Notes**:
+- The function first retrieves the wiki by name to get its ID.
+- It then creates or updates the page using the proper version descriptor for the wiki's repository.

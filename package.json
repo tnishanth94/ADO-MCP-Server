@@ -1,0 +1,23 @@
+{
+  "name": "ado-mcp-server",
+  "version": "1.0.0",
+  "description": "A Model Context Protocol (MCP) server for Azure DevOps integration. Create work items, pull requests, and manage Azure DevOps workflows through AI assistants.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": [
+    "azure-devops",
+    "mcp",
+    "server",
+    "automation",
+    "ai"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.17.2",
+    "axios": "^1.11.0",
+    "node-fetch": "^3.3.2"
+  }
+}
